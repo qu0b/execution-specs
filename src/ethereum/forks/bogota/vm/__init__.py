@@ -259,6 +259,9 @@ class FrameContext:
     """
 
     outstanding_charge_owners: Dict[Tuple[Address, Bytes32], Uint]
+    outstanding_tcreate_balance_owners: Dict[Address, Uint] = field(
+        default_factory=dict
+    )
     """
     For each storage slot whose creation charge is outstanding, the
     index of the frame that paid it. A refill of the slot lowers the
@@ -332,6 +335,9 @@ def copy_frame_context(
         outstanding_charge_owners=dict(
             frame_context.outstanding_charge_owners
         ),
+        outstanding_tcreate_balance_owners=dict(
+            frame_context.outstanding_tcreate_balance_owners
+        ),
     )
 
 
@@ -355,6 +361,9 @@ def restore_frame_context(
     frame_context.state_gas_left = snapshot.state_gas_left
     frame_context.outstanding_charge_owners = (
         snapshot.outstanding_charge_owners
+    )
+    frame_context.outstanding_tcreate_balance_owners = (
+        snapshot.outstanding_tcreate_balance_owners
     )
 
 

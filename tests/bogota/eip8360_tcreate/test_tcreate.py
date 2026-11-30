@@ -12,6 +12,8 @@ from execution_testing import (
     Address,
     Alloc,
     Bytecode,
+    Conditional,
+    Frame,
     Initcode,
     Op,
     StateTestFiller,
@@ -23,6 +25,7 @@ from execution_testing import (
 )
 from execution_testing import Macros as Om
 
+from ..eip8141_frame_transactions.spec import Spec as Spec8141
 from .spec import ref_spec_8360
 
 REFERENCE_SPEC_GIT_PATH = ref_spec_8360.git_path
@@ -31,6 +34,7 @@ REFERENCE_SPEC_VERSION = ref_spec_8360.version
 pytestmark = pytest.mark.valid_from("EIP8360")
 
 SALT = 0x8360
+APPROVE_ALL = Op.APPROVE(0, 0, Spec8141.APPROVE_EXECUTION_AND_PAYMENT)
 
 
 def _factory_tcreate(initcode: Bytecode, value: int = 0) -> Bytecode:
@@ -240,9 +244,7 @@ def test_create_from_tcreate_persists(
         balance=1,
     )
     tcreated = compute_tcreate_address(factory, SALT, initcode)
-    child = compute_create_address(
-        address=tcreated, nonce=1, opcode=Op.CREATE
-    )
+    child = compute_create_address(address=tcreated, nonce=1, opcode=Op.CREATE)
 
     storage = Storage()
     entry = pre.deploy_contract(
@@ -260,4 +262,149 @@ def test_create_from_tcreate_persists(
             tcreated: Account.NONEXISTENT,
             child: Account(nonce=1, code=child_runtime),
         },
+    )
+
+
+@pytest.mark.parametrize("endowment", [0, 3])
+def test_tcreate_frame_tx_end_of_tx_finalization(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    endowment: int,
+) -> None:
+    """
+    Verify Type-6 EIP-8141 FrameTransaction finalizes TCREATE accounts.
+
+    After a frame transaction completes, TCREATE code and nonce are discarded;
+    a non-zero endowment remains as balance, and a zero-balance account is
+    removed.
+    """
+    t_init = Initcode(deploy_code=Op.PUSH1(0x42) + Op.STOP)
+    sender_code = Conditional(
+        condition=Op.ISZERO(Op.TXPARAM(Spec8141.TXPARAM_CURRENT_FRAME_INDEX)),
+        if_true=APPROVE_ALL,
+        if_false=(
+            Om.MSTORE(t_init, 0)
+            + Op.SSTORE(
+                0,
+                Op.TCREATE(
+                    value=endowment, offset=0, size=len(t_init), salt=SALT
+                ),
+            )
+            + Op.STOP
+        ),
+    )
+    sender = pre.deploy_contract(code=sender_code, balance=10**18)
+    tcreated = compute_tcreate_address(sender, SALT, t_init)
+
+    tx = Transaction(
+        ty=Spec8141.FRAME_TX_TYPE,
+        sender=sender,
+        nonce=1,
+        frames=[
+            Frame(
+                mode=Spec8141.MODE_VERIFY,
+                flags=Spec8141.APPROVE_EXECUTION_AND_PAYMENT,
+                gas_limit=100_000,
+                state_gas_limit=0,
+            ),
+            Frame(
+                mode=Spec8141.MODE_SENDER,
+                gas_limit=500_000,
+                state_gas_limit=500_000,
+            ),
+        ],
+    )
+
+    post: dict[Address, Account] = {sender: Account(storage={0: tcreated})}
+    if endowment:
+        post[tcreated] = Account(balance=endowment, nonce=0, code=b"")
+    else:
+        post[tcreated] = Account.NONEXISTENT
+
+    state_test(pre=pre, post=post, tx=tx)
+
+
+@pytest.mark.parametrize(
+    "drain_via_sendall",
+    [
+        pytest.param(False, id="frame-tx-call-drain"),
+        pytest.param(True, id="frame-tx-sendall-drain"),
+    ],
+)
+def test_tcreate_frame_tx_cross_frame_balance_refill(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    drain_via_sendall: bool,
+) -> None:
+    """
+    Verify Type-6 FrameTransaction support for TCREATE balance refills.
+
+    - Frame 0 (VERIFY): sender approves.
+    - Frame 1 (SENDER): sender TCREATEs and funds T with value=1 (charging
+      NEW_ACCOUNT state gas to Frame 1's state pool).
+    - Frame 2 (SENDER): sender calls T which drains its balance to sink via
+      CALL or SENDALL, refilling Frame 1's state gas receipt cleanly without
+      hitting `assert gas_meter.reservoir is not None`.
+    """
+    sink = pre.fund_eoa(amount=1)
+    drain_runtime = (
+        Op.SELFDESTRUCT(sink)
+        if drain_via_sendall
+        else Op.POP(Op.CALL(address=sink, value=Op.SELFBALANCE)) + Op.STOP
+    )
+    t_init = Initcode(deploy_code=drain_runtime)
+
+    sender_code = Conditional(
+        condition=Op.ISZERO(Op.TXPARAM(Spec8141.TXPARAM_CURRENT_FRAME_INDEX)),
+        if_true=APPROVE_ALL,
+        if_false=Conditional(
+            condition=Op.EQ(
+                Op.TXPARAM(Spec8141.TXPARAM_CURRENT_FRAME_INDEX), 1
+            ),
+            if_true=(
+                Om.MSTORE(t_init, 0)
+                + Op.SSTORE(
+                    0,
+                    Op.TCREATE(value=1, offset=0, size=len(t_init), salt=SALT),
+                )
+                + Op.STOP
+            ),
+            if_false=(Op.SSTORE(1, Op.CALL(address=Op.SLOAD(0))) + Op.STOP),
+        ),
+    )
+    sender = pre.deploy_contract(code=sender_code, balance=10**18)
+    tcreated = compute_tcreate_address(sender, SALT, t_init)
+
+    tx = Transaction(
+        ty=Spec8141.FRAME_TX_TYPE,
+        sender=sender,
+        nonce=1,
+        frames=[
+            Frame(
+                mode=Spec8141.MODE_VERIFY,
+                flags=Spec8141.APPROVE_EXECUTION_AND_PAYMENT,
+                gas_limit=100_000,
+                state_gas_limit=0,
+            ),
+            Frame(
+                mode=Spec8141.MODE_SENDER,
+                gas_limit=500_000,
+                state_gas_limit=500_000,
+            ),
+            Frame(
+                mode=Spec8141.MODE_SENDER,
+                gas_limit=500_000,
+                state_gas_limit=500_000,
+            ),
+        ],
+    )
+
+    state_test(
+        pre=pre,
+        post={
+            sender: Account(storage={0: tcreated, 1: 1}),
+            sink: Account(balance=2),
+            tcreated: Account.NONEXISTENT,
+        },
+        tx=tx,
     )

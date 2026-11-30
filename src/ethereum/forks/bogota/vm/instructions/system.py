@@ -994,13 +994,18 @@ def sendall(evm: Evm) -> None:
     # account uses the TCREATE balance state-gas table (ordered rows),
     # not the EIP-8037 selfdestruct refill rules.
     if is_tcreate_account(tx_state, originator) and originator_balance != 0:
+        from ...vm.interpreter import (
+            charge_tcreate_balance_state_gas,
+            refill_tcreate_balance_state_gas,
+        )
+
         original = get_pre_state_account(tx_state, originator).balance
         current = originator_balance
         new = U256(0)
         if original == U256(0) and current != U256(0) and new == U256(0):
-            credit_state_gas_refund(evm.gas_meter, StateGasCosts.NEW_ACCOUNT)
+            refill_tcreate_balance_state_gas(evm, originator)
         elif original == U256(0) and current == U256(0) and new != U256(0):
-            charge_state_gas(evm, StateGasCosts.NEW_ACCOUNT)
+            charge_tcreate_balance_state_gas(evm, originator)
 
     # Transfer balance
     move_ether(tx_state, originator, beneficiary, originator_balance)
