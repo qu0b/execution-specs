@@ -58,6 +58,7 @@ from ..vm.gas import (
     charge_state_gas,
     charge_state_gas_from_meter,
     commit_state_gas,
+    credit_frame_state_gas_refund,
     credit_state_gas_refund,
     forfeit_remaining_gas,
     restore_state_gas,
@@ -455,45 +456,31 @@ def process_call(evm: Evm) -> Evm:
     try:
         if evm.should_transfer_value and evm.value != 0:
             # EIP-8360: state-gas for balance changes on TCREATE accounts.
-            # Rows are evaluated in order; the first match applies.
-            if is_tcreate_account(tx_state, evm.current_target):
-                original = get_pre_state_account(
+            # Self-transfers (caller == target) leave balance unchanged.
+            if evm.caller != evm.current_target:
+                if not evm.tcreate_target_charged and is_tcreate_account(
                     tx_state, evm.current_target
-                ).balance
-                current = get_account(tx_state, evm.current_target).balance
-                new = current + evm.value
-                if (
-                    original == U256(0)
-                    and current != U256(0)
-                    and new == U256(0)
                 ):
-                    credit_state_gas_refund(
-                        evm.gas_meter, StateGasCosts.NEW_ACCOUNT
-                    )
-                elif (
-                    original == U256(0)
-                    and current == U256(0)
-                    and new != U256(0)
-                ):
-                    charge_state_gas(evm, StateGasCosts.NEW_ACCOUNT)
-            if is_tcreate_account(tx_state, evm.caller):
-                original = get_pre_state_account(tx_state, evm.caller).balance
-                current = get_account(tx_state, evm.caller).balance
-                new = current - evm.value
-                if (
-                    original == U256(0)
-                    and current != U256(0)
-                    and new == U256(0)
-                ):
-                    credit_state_gas_refund(
-                        evm.gas_meter, StateGasCosts.NEW_ACCOUNT
-                    )
-                elif (
-                    original == U256(0)
-                    and current == U256(0)
-                    and new != U256(0)
-                ):
-                    charge_state_gas(evm, StateGasCosts.NEW_ACCOUNT)
+                    original = get_pre_state_account(
+                        tx_state, evm.current_target
+                    ).balance
+                    current = get_account(tx_state, evm.current_target).balance
+                    if original == U256(0) and current == U256(0):
+                        charge_tcreate_balance_state_gas(
+                            evm, evm.current_target
+                        )
+                if is_tcreate_account(tx_state, evm.caller):
+                    original = get_pre_state_account(
+                        tx_state, evm.caller
+                    ).balance
+                    current = get_account(tx_state, evm.caller).balance
+                    new = current - evm.value
+                    if (
+                        original == U256(0)
+                        and current != U256(0)
+                        and new == U256(0)
+                    ):
+                        refill_tcreate_balance_state_gas(evm, evm.caller)
             move_ether(
                 tx_state,
                 evm.caller,
@@ -546,3 +533,35 @@ def process_call(evm: Evm) -> Evm:
         restore_tx_state(tx_state, snapshot)
         restore_frame_context(evm.tx_env, frame_context_snapshot)
     return evm
+
+
+def charge_tcreate_balance_state_gas(evm: Evm, address: Address) -> None:
+    """
+    Charge `StateGasCosts.NEW_ACCOUNT` for a TCREATE account's first
+    non-zero balance transition (0 -> x), recording frame ownership for
+    EIP-8141 frame transactions.
+    """
+    charge_state_gas(evm, StateGasCosts.NEW_ACCOUNT)
+    frame_context = evm.tx_env.frame_context
+    if frame_context is not None:
+        frame_context.outstanding_tcreate_balance_owners[address] = (
+            frame_context.current_frame_index
+        )
+
+
+def refill_tcreate_balance_state_gas(evm: Evm, address: Address) -> None:
+    """
+    Refill `StateGasCosts.NEW_ACCOUNT` when a TCREATE account whose
+    pre-transaction balance was 0 drains back to 0 (x -> 0), crediting
+    the reservoir/spill in legacy transactions or the owning frame in
+    EIP-8141 frame transactions.
+    """
+    if evm.gas_meter.reservoir is not None:
+        credit_state_gas_refund(evm.gas_meter, StateGasCosts.NEW_ACCOUNT)
+    else:
+        frame_context = evm.tx_env.frame_context
+        assert frame_context is not None
+        owner = frame_context.outstanding_tcreate_balance_owners.pop(address)
+        credit_frame_state_gas_refund(
+            frame_context, owner, StateGasCosts.NEW_ACCOUNT
+        )

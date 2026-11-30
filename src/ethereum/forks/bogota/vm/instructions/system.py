@@ -39,12 +39,7 @@ from ...utils.address import (
 )
 from ...vm.eoa_delegation import calculate_delegation_cost
 from .. import CALL_SUCCESS, Evm, emit_transfer_log, incorporate_child
-from ..exceptions import (
-    InvalidOpcode,
-    OutOfGasError,
-    Revert,
-    WriteInStaticContext,
-)
+from ..exceptions import OutOfGasError, Revert, WriteInStaticContext
 from ..gas import (
     GasCosts,
     GasMeter,
@@ -286,15 +281,9 @@ def create2(evm: Evm) -> None:
     # This import causes a circular import error
     # if it's not moved inside this method
     from ...vm.interpreter import MAX_INIT_CODE_SIZE
-    from . import Ops
 
     if evm.is_static:
         raise WriteInStaticContext
-
-    # EIP-8360: CREATE2 in a TCREATE account context exceptional-halts
-    # without accessing the derived address or pushing 0.
-    if is_tcreate_account(evm.tx_env.state, evm.current_target):
-        raise InvalidOpcode(Ops.CREATE2.value)
 
     # STACK
     endowment = pop(evm.stack)
@@ -559,6 +548,7 @@ class GenericCall:
     disable_precompiles: bool
     new_account_charged: bool = False
     insufficient_balance: bool = False
+    tcreate_target_charged: bool = False
     """
     True when the calling account cannot cover `value`; the call then
     aborts in preflight without spawning the child frame.
@@ -594,6 +584,10 @@ def generic_call(evm: Evm, params: GenericCall) -> None:
             else:
                 frame_context = evm.tx_env.frame_context
                 assert frame_context is not None
+                if params.tcreate_target_charged:
+                    frame_context.outstanding_tcreate_balance_owners.pop(
+                        params.to, None
+                    )
                 credit_frame_state_gas_refund(
                     frame_context,
                     frame_context.current_frame_index,
@@ -659,6 +653,7 @@ def generic_call(evm: Evm, params: GenericCall) -> None:
         running=True,
         output=b"",
         error=None,
+        tcreate_target_charged=params.tcreate_target_charged,
     )
 
     child_evm = process_call(child_evm)
@@ -678,6 +673,10 @@ def generic_call(evm: Evm, params: GenericCall) -> None:
             else:
                 frame_context = evm.tx_env.frame_context
                 assert frame_context is not None
+                if params.tcreate_target_charged:
+                    frame_context.outstanding_tcreate_balance_owners.pop(
+                        params.to, None
+                    )
                 credit_frame_state_gas_refund(
                     frame_context,
                     frame_context.current_frame_index,
@@ -775,9 +774,22 @@ def call(evm: Evm) -> None:
     # the frame whose opcode causes it; refilled in `generic_call`
     # whenever the creation fails or never happens.
     has_value = value != 0
-    new_account_charged = has_value and not is_account_alive(tx_state, to)
+    tcreate_target_charged = (
+        has_value
+        and to != evm.current_target
+        and is_tcreate_account(tx_state, to)
+        and get_pre_state_account(tx_state, to).balance == U256(0)
+        and get_account(tx_state, to).balance == U256(0)
+    )
+    new_account_charged = has_value and (
+        not is_account_alive(tx_state, to) or tcreate_target_charged
+    )
     if new_account_charged:
         charge_state_gas(evm, StateGasCosts.NEW_ACCOUNT)
+        if tcreate_target_charged and evm.tx_env.frame_context is not None:
+            evm.tx_env.frame_context.outstanding_tcreate_balance_owners[to] = (
+                evm.tx_env.frame_context.current_frame_index
+            )
 
     # CHILD GRANT
     # Computed after every charge above, so any state-gas spill has
@@ -814,6 +826,7 @@ def call(evm: Evm) -> None:
             disable_precompiles=is_delegated,
             new_account_charged=new_account_charged,
             insufficient_balance=sender_balance < value,
+            tcreate_target_charged=tcreate_target_charged,
         ),
     )
 
@@ -967,40 +980,50 @@ def sendall(evm: Evm) -> None:
     if is_cold_access:
         evm.accessed_addresses.add(beneficiary)
 
+    from ...vm.interpreter import refill_tcreate_balance_state_gas
+
     # STATE GAS
-    # A sweep that will create the beneficiary pays the account write
-    # and the creation, charged by the frame whose opcode causes it;
-    # it refills only through the frame's own rollback.
-    state_gas = StateGas(Uint(0))
-    account_write_gas = GasCosts.ZERO
-    if (
-        not is_account_alive(tx_state, beneficiary)
-        and get_account(tx_state, evm.current_target).balance != 0
-    ):
-        state_gas = StateGasCosts.NEW_ACCOUNT
-        account_write_gas = GasCosts.ACCOUNT_WRITE
-
-    # Charge execution gas before state gas so that an execution-gas
-    # OOG does not consume state gas that would inflate the parent's
-    # reservoir on frame failure.
-    charge_gas(evm, gas_cost + account_write_gas)
-    charge_state_gas(evm, state_gas)
-
-    # OPERATION
+    # A sweep that will create the beneficiary (or fund a 0-balance TCREATE
+    # beneficiary for the first time) pays NEW_ACCOUNT state gas; execution
+    # gas is charged before state gas so execution OOG never leaks state gas.
     originator = evm.current_target
     originator_balance = get_account(tx_state, originator).balance
+    state_gas = StateGas(Uint(0))
+    account_write_gas = GasCosts.ZERO
+    tcreate_beneficiary_first_balance = (
+        beneficiary != originator
+        and originator_balance != 0
+        and is_tcreate_account(tx_state, beneficiary)
+        and get_pre_state_account(tx_state, beneficiary).balance == U256(0)
+        and get_account(tx_state, beneficiary).balance == U256(0)
+    )
+    if not is_account_alive(tx_state, beneficiary) and originator_balance != 0:
+        state_gas = StateGasCosts.NEW_ACCOUNT
+        account_write_gas = GasCosts.ACCOUNT_WRITE
+    elif tcreate_beneficiary_first_balance:
+        state_gas = StateGasCosts.NEW_ACCOUNT
 
-    # EIP-8360: SENDALL/SELFDESTRUCT-style balance sweep from a TCREATE
-    # account uses the TCREATE balance state-gas table (ordered rows),
-    # not the EIP-8037 selfdestruct refill rules.
-    if is_tcreate_account(tx_state, originator) and originator_balance != 0:
+    charge_gas(evm, gas_cost + account_write_gas)
+    charge_state_gas(evm, state_gas)
+    if (
+        tcreate_beneficiary_first_balance
+        and evm.tx_env.frame_context is not None
+    ):
+        evm.tx_env.frame_context.outstanding_tcreate_balance_owners[
+            beneficiary
+        ] = evm.tx_env.frame_context.current_frame_index
+
+    # OPERATION
+    # EIP-8360: SENDALL from a TCREATE account refills NEW_ACCOUNT state gas
+    # when draining to 0 (original == 0 -> x -> 0), skipped on self-sweep.
+    if (
+        beneficiary != originator
+        and is_tcreate_account(tx_state, originator)
+        and originator_balance != 0
+    ):
         original = get_pre_state_account(tx_state, originator).balance
-        current = originator_balance
-        new = U256(0)
-        if original == U256(0) and current != U256(0) and new == U256(0):
-            credit_state_gas_refund(evm.gas_meter, StateGasCosts.NEW_ACCOUNT)
-        elif original == U256(0) and current == U256(0) and new != U256(0):
-            charge_state_gas(evm, StateGasCosts.NEW_ACCOUNT)
+        if original == U256(0):
+            refill_tcreate_balance_state_gas(evm, originator)
 
     # Transfer balance
     move_ether(tx_state, originator, beneficiary, originator_balance)
