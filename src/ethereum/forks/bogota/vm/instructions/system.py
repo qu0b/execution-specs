@@ -39,12 +39,7 @@ from ...utils.address import (
 )
 from ...vm.eoa_delegation import calculate_delegation_cost
 from .. import CALL_SUCCESS, Evm, emit_transfer_log, incorporate_child
-from ..exceptions import (
-    InvalidOpcode,
-    OutOfGasError,
-    Revert,
-    WriteInStaticContext,
-)
+from ..exceptions import OutOfGasError, Revert, WriteInStaticContext
 from ..gas import (
     GasCosts,
     GasMeter,
@@ -286,15 +281,9 @@ def create2(evm: Evm) -> None:
     # This import causes a circular import error
     # if it's not moved inside this method
     from ...vm.interpreter import MAX_INIT_CODE_SIZE
-    from . import Ops
 
     if evm.is_static:
         raise WriteInStaticContext
-
-    # EIP-8360: CREATE2 in a TCREATE account context exceptional-halts
-    # without accessing the derived address or pushing 0.
-    if is_tcreate_account(evm.tx_env.state, evm.current_target):
-        raise InvalidOpcode(Ops.CREATE2.value)
 
     # STACK
     endowment = pop(evm.stack)

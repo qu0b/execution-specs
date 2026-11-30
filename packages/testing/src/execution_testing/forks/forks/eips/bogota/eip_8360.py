@@ -29,7 +29,9 @@ class EIP8360(BaseFork):
         # (+ memory / initcode / keccak) at runtime.
         return {
             **base_map,
-            Opcodes.TCREATE: gas_costs.WARM_ACCESS + 32_000,
+            Opcodes.TCREATE: gas_costs.WARM_ACCESS
+            + gas_costs.ACCOUNT_WRITE
+            + gas_costs.COLD_ACCOUNT_ACCESS,
         }
 
     @classmethod

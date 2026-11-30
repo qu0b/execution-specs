@@ -1,9 +1,10 @@
 """
 Tests for [EIP-8360: TCREATE Opcode](https://eips.ethereum.org/EIPS/eip-8360).
 
-Implements the rules from ethereum/EIPs#12370: ``0xfe`` address prefix,
+Implements EIP-8360 / ethereum/EIPs#12721: ``0xfe`` address prefix,
 no deployer nonce bump, end-of-tx code/nonce discard, ``SLOAD``/``SSTORE``
-and ``CREATE2`` halt in a TCREATE account context.
+halt in a TCREATE account context, ``CREATE2`` permitted inside TCREATE,
+and full ``EXTCODEHASH``/``EXTCODESIZE`` lifecycle.
 """
 
 import pytest
@@ -11,7 +12,10 @@ from execution_testing import (
     Account,
     Address,
     Alloc,
+    Block,
+    BlockchainTestFiller,
     Bytecode,
+    Conditional,
     Initcode,
     Op,
     StateTestFiller,
@@ -31,6 +35,7 @@ REFERENCE_SPEC_VERSION = ref_spec_8360.version
 pytestmark = pytest.mark.valid_from("EIP8360")
 
 SALT = 0x8360
+EMPTY_CODE_HASH = Bytecode().keccak256()
 
 
 def _factory_tcreate(initcode: Bytecode, value: int = 0) -> Bytecode:
@@ -178,41 +183,6 @@ def test_sstore_halts_in_tcreate_context(
     )
 
 
-def test_create2_halts_in_tcreate_context(
-    state_test: StateTestFiller,
-    pre: Alloc,
-) -> None:
-    """CREATE2 in a TCREATE account exceptional-halts."""
-    inner_init = Initcode(deploy_code=Op.STOP)
-    runtime = (
-        Om.MSTORE(inner_init, 0)
-        + Op.CREATE2(value=0, offset=0, size=len(inner_init), salt=1)
-        + Op.STOP
-    )
-    initcode = Initcode(deploy_code=runtime)
-
-    factory_code = (
-        Om.MSTORE(initcode, 0)
-        + Op.SSTORE(
-            0, Op.TCREATE(value=0, offset=0, size=len(initcode), salt=SALT)
-        )
-        + Op.SSTORE(1, Op.CALL(address=Op.SLOAD(0), gas=500_000))
-    )
-    factory = pre.deploy_contract(code=factory_code, balance=1)
-    tcreated = compute_tcreate_address(factory, SALT, initcode)
-    sender = pre.fund_eoa()
-
-    state_test(
-        pre=pre,
-        tx=Transaction(sender=sender, to=factory, gas_limit=3_000_000),
-        post={
-            # CALL into TCREATE account fails (CREATE2 halt) → slot 1 is 0
-            factory: Account(storage={0: tcreated, 1: 0}, nonce=1),
-            tcreated: Account.NONEXISTENT,
-        },
-    )
-
-
 def test_create_from_tcreate_persists(
     state_test: StateTestFiller,
     pre: Alloc,
@@ -240,9 +210,7 @@ def test_create_from_tcreate_persists(
         balance=1,
     )
     tcreated = compute_tcreate_address(factory, SALT, initcode)
-    child = compute_create_address(
-        address=tcreated, nonce=1, opcode=Op.CREATE
-    )
+    child = compute_create_address(address=tcreated, nonce=1, opcode=Op.CREATE)
 
     storage = Storage()
     entry = pre.deploy_contract(
@@ -261,3 +229,296 @@ def test_create_from_tcreate_persists(
             child: Account(nonce=1, code=child_runtime),
         },
     )
+
+
+def test_create2_inside_tcreate_persists_bumps_nonce_and_collides_cross_tx(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+) -> None:
+    """
+    EIPs#12721 permits CREATE2 inside a TCREATE account:
+    - Tx 1: TCREATE runs CREATE2 (persistent child) then CREATE (derives
+      nonce-2 address because CREATE2 bumped TCREATE's nonce 1 -> 2).
+    - Tx 2: Re-TCREATE at the same address; repeated CREATE2 collides per
+      EIP-684 (returns 0) while still incrementing nonce 1 -> 2 so a second
+      CREATE with fresh initcode collides at nonce 2, and a third succeeds at
+      nonce 3.
+    """
+    c2_salt = 0x12721
+    child_c2_runtime = Op.PUSH1(0xC2) + Op.STOP
+    child_c2_init = Initcode(deploy_code=child_c2_runtime)
+    child_c1_runtime = Op.PUSH1(0xC1) + Op.STOP
+    child_c1_init = Initcode(deploy_code=child_c1_runtime)
+
+    # TCREATE runtime dispatched by calldata selector:
+    # - 0: CREATE2(c2_salt, child_c2_init) -> return address
+    # - 1: CREATE(child_c1_init) -> return address
+    t_runtime = Conditional(
+        condition=Op.EQ(Op.CALLDATALOAD(0), 0),
+        if_true=(
+            Om.MSTORE(child_c2_init, 64)
+            + Op.MSTORE(
+                0,
+                Op.CREATE2(
+                    value=0,
+                    offset=64,
+                    size=len(child_c2_init),
+                    salt=c2_salt,
+                ),
+            )
+        ),
+        if_false=(
+            Om.MSTORE(child_c1_init, 64)
+            + Op.MSTORE(
+                0, Op.CREATE(value=0, offset=64, size=len(child_c1_init))
+            )
+        ),
+    ) + Op.RETURN(0, 32)
+    t_init = Initcode(deploy_code=t_runtime)
+
+    def _call_t(selector: int, slot: int, gas: int = 500_000) -> Bytecode:
+        return (
+            Op.MSTORE(0, selector)
+            + Op.MSTORE(32, 0)
+            + Op.POP(
+                Op.CALL(
+                    gas=gas,
+                    address=Op.MLOAD(128),
+                    args_offset=0,
+                    args_size=32,
+                    ret_offset=32,
+                    ret_size=32,
+                )
+            )
+            + Op.SSTORE(slot, Op.MLOAD(32))
+        )
+
+    # Factory: TCREATE then invoke separate sub-calls (so a colliding CREATE*
+    # burning 63/64 of its sub-call gas does not starve subsequent checks).
+    # - tx1 (calldata==0): CREATE2 (nonce 1->2), then CREATE (nonce 2->3)
+    # - tx2 (calldata==1): CREATE2 (collides, nonce 1->2), CREATE (collides at
+    #   nonce 2, nonce 2->3), CREATE (succeeds at nonce 3)
+    factory_code = (
+        Om.MSTORE(t_init, 256)
+        + Op.MSTORE(
+            128,
+            Op.TCREATE(value=0, offset=256, size=len(t_init), salt=SALT),
+        )
+        + Conditional(
+            condition=Op.EQ(Op.CALLDATALOAD(0), 0),
+            if_true=_call_t(0, 10) + _call_t(1, 11),
+            if_false=_call_t(0, 20) + _call_t(1, 21) + _call_t(1, 22),
+        )
+        + Op.STOP
+    )
+    factory = pre.deploy_contract(code=factory_code)
+    tcreated = compute_tcreate_address(factory, SALT, t_init)
+    c2_child = compute_create2_address(tcreated, c2_salt, child_c2_init)
+    nonce2_child = compute_create_address(
+        address=tcreated, nonce=2, opcode=Op.CREATE
+    )
+    nonce3_child = compute_create_address(
+        address=tcreated, nonce=3, opcode=Op.CREATE
+    )
+
+    sender = pre.fund_eoa()
+    tx1 = Transaction(
+        sender=sender,
+        to=factory,
+        data=b"\x00" * 32,
+        nonce=0,
+        gas_limit=3_000_000,
+    )
+    tx2 = Transaction(
+        sender=sender,
+        to=factory,
+        data=(1).to_bytes(32, "big"),
+        nonce=1,
+        gas_limit=3_000_000,
+    )
+
+    blockchain_test(
+        pre=pre,
+        blocks=[Block(txs=[tx1, tx2])],
+        post={
+            factory: Account(
+                storage={
+                    10: c2_child,
+                    11: nonce2_child,
+                    20: 0,  # CREATE2 collision on tx2
+                    21: 0,  # CREATE at nonce 2 collides (CREATE2 bumped nonce)
+                    22: nonce3_child,  # CREATE at nonce 3 succeeds
+                }
+            ),
+            tcreated: Account.NONEXISTENT,
+            c2_child: Account(nonce=1, code=child_c2_runtime),
+            nonce2_child: Account(nonce=1, code=child_c1_runtime),
+            nonce3_child: Account(nonce=1, code=child_c1_runtime),
+        },
+    )
+
+
+def test_create_collision_inside_tcreate_increments_nonce(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+) -> None:
+    """
+    Tx 1: TCREATE deploys persistent child at nonce 1.
+    Tx 2: Re-TCREATE at same address; first CREATE collides (returns 0 and
+    increments nonce 1 -> 2), second CREATE succeeds at nonce 2.
+    """
+    child_runtime = Op.PUSH1(0xAA) + Op.STOP
+    child_init = Initcode(deploy_code=child_runtime)
+    t_runtime = (
+        Om.MSTORE(child_init, 64)
+        + Op.MSTORE(0, Op.CREATE(value=0, offset=64, size=len(child_init)))
+        + Op.RETURN(0, 32)
+    )
+    t_init = Initcode(deploy_code=t_runtime)
+
+    def _call_create(slot: int, gas: int = 500_000) -> Bytecode:
+        return (
+            Op.MSTORE(32, 0)
+            + Op.POP(
+                Op.CALL(
+                    gas=gas,
+                    address=Op.MLOAD(128),
+                    ret_offset=32,
+                    ret_size=32,
+                )
+            )
+            + Op.SSTORE(slot, Op.MLOAD(32))
+        )
+
+    factory_code = (
+        Om.MSTORE(t_init, 256)
+        + Op.MSTORE(
+            128, Op.TCREATE(value=0, offset=256, size=len(t_init), salt=SALT)
+        )
+        + Conditional(
+            condition=Op.EQ(Op.CALLDATALOAD(0), 0),
+            if_true=_call_create(1),
+            if_false=_call_create(2) + _call_create(3),
+        )
+        + Op.STOP
+    )
+    factory = pre.deploy_contract(code=factory_code)
+    tcreated = compute_tcreate_address(factory, SALT, t_init)
+    child1 = compute_create_address(
+        address=tcreated, nonce=1, opcode=Op.CREATE
+    )
+    child2 = compute_create_address(
+        address=tcreated, nonce=2, opcode=Op.CREATE
+    )
+
+    sender = pre.fund_eoa()
+    tx1 = Transaction(
+        sender=sender,
+        to=factory,
+        data=b"\x00" * 32,
+        nonce=0,
+        gas_limit=3_000_000,
+    )
+    tx2 = Transaction(
+        sender=sender,
+        to=factory,
+        data=(1).to_bytes(32, "big"),
+        nonce=1,
+        gas_limit=3_000_000,
+    )
+
+    blockchain_test(
+        pre=pre,
+        blocks=[Block(txs=[tx1, tx2])],
+        post={
+            factory: Account(storage={1: child1, 2: 0, 3: child2}),
+            tcreated: Account.NONEXISTENT,
+            child1: Account(nonce=1, code=child_runtime),
+            child2: Account(nonce=1, code=child_runtime),
+        },
+    )
+
+
+@pytest.mark.parametrize("endowment", [0, 5])
+def test_tcreate_extcodehash_full_lifecycle(
+    blockchain_test: BlockchainTestFiller,
+    pre: Alloc,
+    endowment: int,
+) -> None:
+    """
+    Verify EXTCODEHASH / EXTCODESIZE across all 3 phases of EIPs#12721:
+    1. During initcode: EXTCODEHASH == EMPTY_CODE_HASH (nonce == 1), SIZE == 0.
+    2. Post-initcode (same tx): EXTCODEHASH == runtime hash, SIZE == len.
+    3. Next tx (post-finalization): EXTCODEHASH == 0 if endowment == 0, else
+       EMPTY_CODE_HASH (account keeps balance with nonce 0 and empty code).
+    """
+    runtime = Op.PUSH1(0x42) + Op.STOP
+    recorder = pre.deploy_contract(
+        Op.SSTORE(0, Op.CALLDATALOAD(0))
+        + Op.SSTORE(1, Op.CALLDATALOAD(32))
+        + Op.STOP
+    )
+    # Initcode reports own EXTCODEHASH and EXTCODESIZE to recorder (no SSTORE
+    # inside TCREATE context!).
+    init_prefix = (
+        Op.MSTORE(0, Op.EXTCODEHASH(Op.ADDRESS))
+        + Op.MSTORE(32, Op.EXTCODESIZE(Op.ADDRESS))
+        + Op.POP(Op.CALL(address=recorder, args_offset=0, args_size=64))
+    )
+    t_init = Initcode(deploy_code=runtime, initcode_prefix=init_prefix)
+    factory_code = Conditional(
+        condition=Op.EQ(Op.CALLDATALOAD(0), 0),
+        if_true=(
+            Om.MSTORE(t_init, 0)
+            + Op.SSTORE(
+                0,
+                Op.TCREATE(
+                    value=endowment, offset=0, size=len(t_init), salt=SALT
+                ),
+            )
+            + Op.SSTORE(1, Op.EXTCODEHASH(Op.SLOAD(0)))
+            + Op.SSTORE(2, Op.EXTCODESIZE(Op.SLOAD(0)))
+        ),
+        if_false=(
+            Op.SSTORE(3, Op.EXTCODEHASH(Op.SLOAD(0)))
+            + Op.SSTORE(4, Op.EXTCODESIZE(Op.SLOAD(0)))
+        ),
+    )
+    factory = pre.deploy_contract(code=factory_code, balance=endowment + 10)
+    tcreated = compute_tcreate_address(factory, SALT, t_init)
+    sender = pre.fund_eoa()
+
+    tx1 = Transaction(
+        sender=sender,
+        to=factory,
+        data=b"\x00" * 32,
+        nonce=0,
+        gas_limit=3_000_000,
+    )
+    tx2 = Transaction(
+        sender=sender,
+        to=factory,
+        data=(1).to_bytes(32, "big"),
+        nonce=1,
+        gas_limit=1_000_000,
+    )
+
+    expected_post_tx_hash = EMPTY_CODE_HASH if endowment > 0 else 0
+    post: dict[Address, Account] = {
+        recorder: Account(storage={0: EMPTY_CODE_HASH, 1: 0}),
+        factory: Account(
+            storage={
+                0: tcreated,
+                1: runtime.keccak256(),
+                2: len(runtime),
+                3: expected_post_tx_hash,
+                4: 0,
+            }
+        ),
+    }
+    if endowment > 0:
+        post[tcreated] = Account(balance=endowment, nonce=0, code=b"")
+    else:
+        post[tcreated] = Account.NONEXISTENT
+
+    blockchain_test(pre=pre, blocks=[Block(txs=[tx1, tx2])], post=post)
