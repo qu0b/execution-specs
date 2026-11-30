@@ -478,6 +478,7 @@ class Evm:
     error: Optional[EthereumException]
     accessed_addresses: Set[Address]
     accessed_storage_keys: Set[Tuple[Address, Bytes32]]
+    tcreate_target_charged: bool = False
 
 
 def incorporate_child(evm: Evm, child_evm: Evm) -> None:

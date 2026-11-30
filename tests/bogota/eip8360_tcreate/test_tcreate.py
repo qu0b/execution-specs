@@ -12,6 +12,7 @@ from execution_testing import (
     Address,
     Alloc,
     Bytecode,
+    Conditional,
     Initcode,
     Op,
     StateTestFiller,
@@ -240,9 +241,7 @@ def test_create_from_tcreate_persists(
         balance=1,
     )
     tcreated = compute_tcreate_address(factory, SALT, initcode)
-    child = compute_create_address(
-        address=tcreated, nonce=1, opcode=Op.CREATE
-    )
+    child = compute_create_address(address=tcreated, nonce=1, opcode=Op.CREATE)
 
     storage = Storage()
     entry = pre.deploy_contract(
@@ -261,3 +260,179 @@ def test_create_from_tcreate_persists(
             child: Account(nonce=1, code=child_runtime),
         },
     )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param("call_drain_refill", id="call-0-x-0-refill"),
+        pytest.param("sendall_drain_refill", id="sendall-0-x-0-refill"),
+        pytest.param("self_call_no_refill", id="self-call-no-spurious-refill"),
+        pytest.param(
+            "self_sendall_no_refill", id="self-sendall-no-spurious-refill"
+        ),
+        pytest.param("sendall_into_tcreate", id="sendall-into-0bal-tcreate"),
+        pytest.param("call_gas0_stipend", id="call-gas0-stipend-succeeds"),
+    ],
+)
+def test_tcreate_balance_state_gas_edge_cases(
+    state_test: StateTestFiller,
+    pre: Alloc,
+    mode: str,
+) -> None:
+    """
+    Verify all EIP-8360 / EIPs#12721 balance state-gas edge cases.
+
+    - 0 -> x -> 0 refill via CALL and SENDALL (reclaims NEW_ACCOUNT state gas)
+    - Self-CALL and self-SENDALL leave balance unchanged (no spurious refill)
+    - SENDALL from an external contract into a 0-balance TCREATE account
+      charges NEW_ACCOUNT state gas
+    - CALL(gas=0, to=tcreate, value=1) charges NEW_ACCOUNT in the caller frame
+      so it succeeds instead of OOGing inside the 2,300-gas child stipend
+    """
+    sink = pre.fund_eoa(amount=1)
+    sender = pre.fund_eoa()
+
+    if mode in ("call_drain_refill", "sendall_drain_refill"):
+        drain_op = (
+            Op.POP(Op.CALL(address=sink, value=Op.SELFBALANCE)) + Op.STOP
+            if mode == "call_drain_refill"
+            else Op.SELFDESTRUCT(sink)
+        )
+        t_init = Initcode(deploy_code=drain_op)
+        # Tight gas budget (320,000): easily covers one NEW_ACCOUNT (183,600)
+        # plus execution (~70k) when the first 0 -> 1 -> 0 drain refills
+        # NEW_ACCOUNT; without the refill, two NEW_ACCOUNT charges (367,200)
+        # cannot fit in 320,000 gas.
+        factory_code = (
+            Om.MSTORE(t_init, 0)
+            + Op.MSTORE(
+                128, Op.TCREATE(value=1, offset=0, size=len(t_init), salt=1)
+            )
+            + Op.POP(Op.CALL(address=Op.MLOAD(128)))
+            + Op.MSTORE(
+                160, Op.TCREATE(value=1, offset=0, size=len(t_init), salt=2)
+            )
+            + Op.POP(Op.CALL(address=Op.MLOAD(160)))
+            + Op.STOP
+        )
+        factory = pre.deploy_contract(code=factory_code, balance=10)
+        t1 = compute_tcreate_address(factory, 1, t_init)
+        t2 = compute_tcreate_address(factory, 2, t_init)
+        state_test(
+            pre=pre,
+            tx=Transaction(sender=sender, to=factory, gas_limit=320_000),
+            post={
+                factory: Account(balance=8),
+                sink: Account(balance=3),
+                t1: Account.NONEXISTENT,
+                t2: Account.NONEXISTENT,
+            },
+        )
+    elif mode in ("self_call_no_refill", "self_sendall_no_refill"):
+        self_op = (
+            Conditional(
+                condition=Op.EQ(Op.CALLDATALOAD(0), 1),
+                if_true=Op.STOP,
+                if_false=(
+                    Op.MSTORE(0, 1)
+                    + Op.POP(
+                        Op.CALL(
+                            address=Op.ADDRESS,
+                            value=Op.SELFBALANCE,
+                            args_size=32,
+                        )
+                    )
+                    + Op.STOP
+                ),
+            )
+            if mode == "self_call_no_refill"
+            else Op.SELFDESTRUCT(Op.ADDRESS)
+        )
+        t_init = Initcode(deploy_code=self_op)
+        # helper2 attempts a second funded TCREATE inside a child call.
+        # Under a 320,000 tx gas cap: TCREATE #1 charges 183,600, then
+        # self-CALL/self-SENDALL MUST NOT refill it, so helper2's TCREATE #2
+        # runs out of gas cleanly while TCREATE #1 persists with balance 1.
+        helper2_code = (
+            Om.MSTORE(t_init, 0)
+            + Op.POP(Op.TCREATE(value=1, offset=0, size=len(t_init), salt=2))
+            + Op.STOP
+        )
+        helper2 = pre.deploy_contract(code=helper2_code, balance=10)
+        factory_code = (
+            Om.MSTORE(t_init, 0)
+            + Op.MSTORE(
+                128, Op.TCREATE(value=1, offset=0, size=len(t_init), salt=1)
+            )
+            + Op.POP(Op.CALL(address=Op.MLOAD(128)))
+            + Op.POP(Op.CALL(address=helper2))
+            + Op.STOP
+        )
+        factory = pre.deploy_contract(code=factory_code, balance=10)
+        t1 = compute_tcreate_address(factory, 1, t_init)
+        t2 = compute_tcreate_address(helper2, 2, t_init)
+        state_test(
+            pre=pre,
+            tx=Transaction(sender=sender, to=factory, gas_limit=320_000),
+            post={
+                factory: Account(balance=9),
+                helper2: Account(balance=10),
+                t1: Account(balance=1, nonce=0, code=b""),
+                t2: Account.NONEXISTENT,
+            },
+        )
+    elif mode == "sendall_into_tcreate":
+        t_init = Initcode(deploy_code=Op.STOP)
+        sweeper = pre.deploy_contract(
+            code=Op.SELFDESTRUCT(Op.CALLDATALOAD(0)), balance=5
+        )
+        # Create 0-balance TCREATE (0 state gas), then trigger sweeper's
+        # SENDALL(tcreated) with only 100k gas -> MUST OOG because sweeping
+        # into a 0-balance TCREATE charges 183,600 NEW_ACCOUNT state gas!
+        # Then retry with 300k gas -> MUST succeed!
+        factory_code = (
+            Om.MSTORE(t_init, 0)
+            + Op.MSTORE(
+                128, Op.TCREATE(value=0, offset=0, size=len(t_init), salt=SALT)
+            )
+            + Op.MSTORE(0, Op.MLOAD(128))
+            + Op.SSTORE(0, Op.CALL(gas=100_000, address=sweeper, args_size=32))
+            + Op.SSTORE(1, Op.CALL(gas=300_000, address=sweeper, args_size=32))
+            + Op.STOP
+        )
+        factory = pre.deploy_contract(code=factory_code)
+        tcreated = compute_tcreate_address(factory, SALT, t_init)
+        state_test(
+            pre=pre,
+            tx=Transaction(sender=sender, to=factory, gas_limit=1_000_000),
+            post={
+                factory: Account(storage={0: 0, 1: 1}),
+                tcreated: Account(balance=5, nonce=0, code=b""),
+                sweeper: Account(balance=0),
+            },
+        )
+    else:
+        assert mode == "call_gas0_stipend"
+        t_init = Initcode(deploy_code=Op.STOP)
+        # Create 0-balance TCREATE, then CALL(gas=0, to=tcreated, value=1).
+        # Caller has plenty of execution gas, while child only gets the 2,300
+        # gas stipend -> succeeds because NEW_ACCOUNT is charged in caller!
+        factory_code = (
+            Om.MSTORE(t_init, 0)
+            + Op.MSTORE(
+                128, Op.TCREATE(value=0, offset=0, size=len(t_init), salt=SALT)
+            )
+            + Op.SSTORE(0, Op.CALL(gas=0, address=Op.MLOAD(128), value=1))
+            + Op.STOP
+        )
+        factory = pre.deploy_contract(code=factory_code, balance=10)
+        tcreated = compute_tcreate_address(factory, SALT, t_init)
+        state_test(
+            pre=pre,
+            tx=Transaction(sender=sender, to=factory, gas_limit=1_000_000),
+            post={
+                factory: Account(storage={0: 1}, balance=9),
+                tcreated: Account(balance=1, nonce=0, code=b""),
+            },
+        )

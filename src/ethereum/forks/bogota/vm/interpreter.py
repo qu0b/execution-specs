@@ -455,45 +455,31 @@ def process_call(evm: Evm) -> Evm:
     try:
         if evm.should_transfer_value and evm.value != 0:
             # EIP-8360: state-gas for balance changes on TCREATE accounts.
-            # Rows are evaluated in order; the first match applies.
-            if is_tcreate_account(tx_state, evm.current_target):
-                original = get_pre_state_account(
+            # Self-transfers (caller == target) leave balance unchanged.
+            if evm.caller != evm.current_target:
+                if not evm.tcreate_target_charged and is_tcreate_account(
                     tx_state, evm.current_target
-                ).balance
-                current = get_account(tx_state, evm.current_target).balance
-                new = current + evm.value
-                if (
-                    original == U256(0)
-                    and current != U256(0)
-                    and new == U256(0)
                 ):
-                    credit_state_gas_refund(
-                        evm.gas_meter, StateGasCosts.NEW_ACCOUNT
-                    )
-                elif (
-                    original == U256(0)
-                    and current == U256(0)
-                    and new != U256(0)
-                ):
-                    charge_state_gas(evm, StateGasCosts.NEW_ACCOUNT)
-            if is_tcreate_account(tx_state, evm.caller):
-                original = get_pre_state_account(tx_state, evm.caller).balance
-                current = get_account(tx_state, evm.caller).balance
-                new = current - evm.value
-                if (
-                    original == U256(0)
-                    and current != U256(0)
-                    and new == U256(0)
-                ):
-                    credit_state_gas_refund(
-                        evm.gas_meter, StateGasCosts.NEW_ACCOUNT
-                    )
-                elif (
-                    original == U256(0)
-                    and current == U256(0)
-                    and new != U256(0)
-                ):
-                    charge_state_gas(evm, StateGasCosts.NEW_ACCOUNT)
+                    original = get_pre_state_account(
+                        tx_state, evm.current_target
+                    ).balance
+                    current = get_account(tx_state, evm.current_target).balance
+                    if original == U256(0) and current == U256(0):
+                        charge_state_gas(evm, StateGasCosts.NEW_ACCOUNT)
+                if is_tcreate_account(tx_state, evm.caller):
+                    original = get_pre_state_account(
+                        tx_state, evm.caller
+                    ).balance
+                    current = get_account(tx_state, evm.caller).balance
+                    new = current - evm.value
+                    if (
+                        original == U256(0)
+                        and current != U256(0)
+                        and new == U256(0)
+                    ):
+                        credit_state_gas_refund(
+                            evm.gas_meter, StateGasCosts.NEW_ACCOUNT
+                        )
             move_ether(
                 tx_state,
                 evm.caller,
